@@ -9,4 +9,4 @@ chess-chaos-core = { path = "../../crates/chess-core" }
 chess-chaos-ai = { path = "../../crates/chess-ai" }
 chess-chaos-uci = { path = "../../crates/chess-uci" }
 shakmaty.workspace = true
-eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "x11", "wayland", "clipboard", "accesskit"] }
+eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "x11", "wayland", "clipboard", "accesskit"] }

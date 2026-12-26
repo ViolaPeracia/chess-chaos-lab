@@ -25,6 +25,8 @@ struct App {
     game: Game,
     opponent: Opponent,
     selected: Option<Square>,
+    board_cursor: Square,
+    board_focus_id: Option<egui::Id>,
     promotion: Role,
     flipped: bool,
     dark: bool,
@@ -54,7 +56,7 @@ struct App {
 
 impl Default for App {
     fn default() -> Self {
-        let (game, mut clock, message, autosave_blocked) = match load_game(&save_path()) {
+        let (game, clock, message, autosave_blocked) = match load_game(&save_path()) {
             Ok(Some((game, clock))) => (game, clock, String::new(), None),
             Ok(None) => (Game::default(), None, String::new(), None),
             Err(error) => match preserve_invalid_save(&save_path()) {
@@ -75,6 +77,17 @@ impl Default for App {
                 }
             },
         };
+        Self::new(game, clock, message, autosave_blocked)
+    }
+}
+
+impl App {
+    fn new(
+        game: Game,
+        mut clock: Option<Clock>,
+        message: String,
+        autosave_blocked: Option<String>,
+    ) -> Self {
         if let Some(clock) = &mut clock {
             clock.pause();
         }
@@ -86,6 +99,8 @@ impl Default for App {
             game,
             opponent: Opponent::Local,
             selected: None,
+            board_cursor: Square::E2,
+            board_focus_id: None,
             promotion: Role::Queen,
             flipped: false,
             dark: true,
@@ -112,11 +127,11 @@ impl Default for App {
             open_combo: None,
         }
     }
-}
 
-impl App {
     fn reset(&mut self, game: Game) {
         self.game = game;
+        self.board_cursor = Square::E2;
+        self.board_focus_id = None;
         self.clock = None;
         self.last_tick = Instant::now();
         self.selected = None;
@@ -311,7 +326,91 @@ impl App {
         }
     }
 
+    fn navigate_board(&mut self, ui: &egui::Ui) -> bool {
+        use egui::Key;
+
+        let Some(id) = self.board_focus_id else {
+            return false;
+        };
+        if !ui.memory(|memory| memory.has_focus(id)) {
+            // egui clears focus before the app handles Escape.
+            return ui.input(|input| input.key_pressed(Key::Escape))
+                && ui.memory(|memory| memory.had_focus_last_frame(id));
+        }
+        if ui.input(|input| input.key_pressed(Key::Tab)) {
+            return false;
+        }
+        let direction = if self.flipped { -1 } else { 1 };
+        let mut handled = false;
+        ui.input(|input| {
+            for event in &input.events {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                    ..
+                } = event
+                else {
+                    continue;
+                };
+                let (dx, dy) = match key {
+                    Key::ArrowUp => (0, direction),
+                    Key::ArrowDown => (0, -direction),
+                    Key::ArrowLeft => (-direction, 0),
+                    Key::ArrowRight => (direction, 0),
+                    _ => continue,
+                };
+                let sq = self.board_cursor;
+                if let (Some(file), Some(rank)) = (sq.file().offset(dx), sq.rank().offset(dy)) {
+                    self.board_cursor = Square::from_coords(file, rank);
+                }
+                handled = true;
+            }
+        });
+        if handled {
+            // Keep an arrow at the edge from jumping to another control.
+            ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+        }
+        handled
+    }
+
+    fn square_focus(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        sq: Square,
+        move_focus: bool,
+    ) {
+        use egui::accesskit::Action;
+
+        // Sense::CLICK skips Tab and egui's automatic AccessKit focus handling.
+        // Keep direct assistive technology access to every square.
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.add_action(Action::Focus);
+        });
+        if move_focus
+            || response.clicked()
+            || ui.input(|input| input.has_accesskit_action_request(response.id, Action::Focus))
+        {
+            self.board_cursor = sq;
+            response.request_focus();
+        }
+        if sq == self.board_cursor {
+            self.board_focus_id = Some(response.id);
+        }
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                response.rect.shrink(1.0),
+                5.0,
+                (2.0, Color32::BLACK),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+
     fn board(&mut self, ui: &mut egui::Ui) {
+        let move_focus = self.navigate_board(ui);
+        let cursor = self.board_cursor;
         let window = ui.ctx().content_rect();
         let cell = ((window.width() - 370.0).min(window.height() - 130.0) / 8.0).clamp(32.0, 74.0);
         ui.set_width(cell * 8.0 + 30.0);
@@ -326,27 +425,22 @@ impl App {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let mut rank_width = 0.0;
         for visual_rank in 0..8 {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                ui.label(format!(
-                    "{}  ",
-                    if self.flipped {
-                        visual_rank + 1
-                    } else {
-                        8 - visual_rank
-                    }
-                ));
+                let rank = if self.flipped {
+                    visual_rank
+                } else {
+                    7 - visual_rank
+                };
+                let label = egui::Label::new(format!("{}  ", rank + 1)).sense(egui::Sense::hover());
+                rank_width = ui.add(label).rect.width();
                 for visual_file in 0..8 {
                     let file = if self.flipped {
                         7 - visual_file
                     } else {
                         visual_file
-                    };
-                    let rank = if self.flipped {
-                        visual_rank
-                    } else {
-                        7 - visual_rank
                     };
                     let sq = Square::new((rank * 8 + file) as u32);
                     let piece = self.game.position().board().piece_at(sq);
@@ -386,7 +480,13 @@ impl App {
                             None => Color32::TRANSPARENT,
                         },
                     );
+                    let sense = if sq == cursor {
+                        egui::Sense::click()
+                    } else {
+                        egui::Sense::CLICK
+                    };
                     let button = egui::Button::new(text)
+                        .sense(sense)
                         .fill(fill)
                         .min_size(Vec2::splat(cell));
                     let response = ui.add(button);
@@ -395,6 +495,7 @@ impl App {
                     response.widget_info(|| {
                         egui::WidgetInfo::selected(egui::Role::Button, true, selected, &name)
                     });
+                    self.square_focus(ui, &response, sq, move_focus && sq == cursor);
                     if response.on_hover_text(sq.to_string()).clicked() {
                         self.click_square(sq);
                     }
@@ -403,17 +504,23 @@ impl App {
             ui.add_space(0.0);
         }
         ui.horizontal(|ui| {
-            ui.add_space(23.0);
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(rank_width);
             for file in 0..8 {
                 ui.add_sized(
                     [cell, 16.0],
                     egui::Label::new(format!(
                         "{}",
                         (b'a' + if self.flipped { 7 - file } else { file }) as char
-                    )),
+                    ))
+                    .sense(egui::Sense::hover()),
                 );
             }
         });
+        ui.add(
+            egui::Label::new("Tab or Shift+Tab to enter or leave the board\nArrows to move focus · Enter or Space to select")
+                .sense(egui::Sense::hover()),
+        );
     }
 }
 
@@ -1072,6 +1179,9 @@ fn main() -> eframe::Result {
         Box::new(|_| Ok(Box::new(App::default()))),
     )
 }
+
+#[cfg(test)]
+mod board_tests;
 
 #[cfg(test)]
 mod tests {
